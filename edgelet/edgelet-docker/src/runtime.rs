@@ -43,7 +43,14 @@ pub struct DockerModuleRuntime<C> {
     allow_elevated_docker_permissions: bool,
     additional_info: BTreeMap<String, String>,
     image_use_data: ImagePruneData,
-    resume: Option<Arc<Mutex<ResumeState>>>,
+    resume: ResumeTracking,
+}
+
+#[derive(Clone)]
+enum ResumeTracking {
+    Disabled,
+    Unavailable,
+    Active(Arc<Mutex<ResumeState>>),
 }
 
 fn merge_env(cur_env: Option<&[String]>, new_env: &BTreeMap<String, String>) -> Vec<String> {
@@ -187,7 +194,7 @@ impl MakeModuleRuntime for DockerModuleRuntime<Connector> {
             allow_elevated_docker_permissions: settings.allow_elevated_docker_permissions(),
             additional_info: settings.additional_info().clone(),
             image_use_data,
-            resume: None,
+            resume: ResumeTracking::Disabled,
         };
 
         Ok(runtime)
@@ -199,20 +206,22 @@ where
     C: Clone + hyper::client::connect::Connect + Send + Sync + 'static,
 {
     pub fn enable_resume(&mut self, directory: &std::path::Path, identity: String) {
-        match ResumeState::open(directory, identity) {
-            Ok(state) => self.resume = Some(Arc::new(Mutex::new(state))),
-            Err(err) => log::warn!("IoT Edge resume: {err:#}; using normal startup"),
-        }
+        self.resume = match ResumeState::open(directory, identity) {
+            Ok(state) => ResumeTracking::Active(Arc::new(Mutex::new(state))),
+            Err(err) => {
+                log::warn!("IoT Edge resume: {err:#}; using normal startup; explicit stop, restart and removal require restoring storage and restarting edged");
+                ResumeTracking::Unavailable
+            }
+        };
     }
 
     pub async fn resume_modules(&self, agent: &str) {
-        let Some(resume) = &self.resume else {
+        let Some(state) = self.lock_resume().await else {
             return;
         };
-        let state = resume.lock().await;
         for (name, id) in state.ordered_modules(agent) {
             match self.inspect_managed_container(name).await {
-                Ok((current_name, current_id)) if current_name == name && current_id == id => {
+                Ok((current_name, current_id, _)) if current_name == name && current_id == id => {
                     if let Err(err) = self.start_container(name, id).await {
                         log::warn!("IoT Edge resume: could not start module {name}: {err:#}");
                     } else {
@@ -223,13 +232,16 @@ where
                     "IoT Edge resume: skipping stale entry for module {name}: ID or name changed"
                 ),
                 Err(err) => {
-                    log::warn!("IoT Edge resume: skipping entry for module {name}: {err:#}")
+                    log::warn!("IoT Edge resume: skipping entry for module {name}: {err:#}");
                 }
             }
         }
     }
 
-    async fn inspect_managed_container(&self, target: &str) -> anyhow::Result<(String, String)> {
+    async fn inspect_managed_container(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<(String, String, bool)> {
         let container = self
             .client
             .container_inspect(target, false)
@@ -250,14 +262,55 @@ where
             .id()
             .filter(|id| valid_container_id(id))
             .context("Docker did not return a full container ID")?;
-        Ok((name.to_owned(), id.to_owned()))
+        let running = container.state().and_then(|state| state.status()) == Some("running");
+        Ok((name.to_owned(), id.to_owned(), running))
     }
 
     async fn lock_resume(&self) -> Option<tokio::sync::MutexGuard<'_, ResumeState>> {
         match &self.resume {
-            Some(resume) => Some(resume.lock().await),
-            None => None,
+            ResumeTracking::Active(resume) => Some(resume.lock().await),
+            _ => None,
         }
+    }
+
+    async fn lock_for_invalidation(
+        &self,
+    ) -> anyhow::Result<Option<tokio::sync::MutexGuard<'_, ResumeState>>> {
+        anyhow::ensure!(!matches!(self.resume, ResumeTracking::Unavailable),
+            "resume state unavailable; restore storage and restart edged before changing module eligibility");
+        Ok(self.lock_resume().await)
+    }
+
+    async fn with_invalidation(
+        &self,
+        state: Option<&mut ResumeState>,
+        name: &str,
+        target: &str,
+        operation: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        let Some(state) = state else {
+            return operation.await;
+        };
+        let previous = state
+            .invalidate(name)
+            .context("could not invalidate resume entry")?;
+        if let Err(err) = operation.await {
+            // Docker replied, or the local notification failed before sending the request.
+            // A transport failure is ambiguous: don't undo a potentially successful stop.
+            if previous.as_deref() == Some(target)
+                && (err.is::<docker::apis::ApiError>() || err.root_cause().is::<Error>())
+                && matches!(self.inspect_managed_container(name).await,
+                    Ok((current, id, true)) if current == name && id == target)
+            {
+                if let Err(restore) = state.record(name.to_owned(), target.to_owned()) {
+                    return Err(err.context(format!(
+                        "also failed to restore resume eligibility: {restore:#}"
+                    )));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Restart an existing module for internal maintenance without changing resume eligibility.
@@ -598,7 +651,7 @@ where
 
     async fn start(&self, id: &str) -> anyhow::Result<()> {
         if let Some(mut state) = self.lock_resume().await {
-            let (name, target) = self.inspect_managed_container(id).await?;
+            let (name, target, _) = self.inspect_managed_container(id).await?;
             self.start_container(&name, &target).await?;
             if let Err(err) = state.record(name, target) {
                 log::warn!("IoT Edge resume: could not record started module {id}: {err:#}");
@@ -610,12 +663,15 @@ where
     }
 
     async fn stop(&self, id: &str, wait_before_kill: Option<Duration>) -> anyhow::Result<()> {
-        if let Some(mut state) = self.lock_resume().await {
-            let (name, target) = self.inspect_managed_container(id).await?;
-            state
-                .invalidate(&name)
-                .context("could not invalidate resume entry before stop")?;
-            self.stop_container(&name, &target, wait_before_kill).await
+        if let Some(mut state) = self.lock_for_invalidation().await? {
+            let (name, target, _) = self.inspect_managed_container(id).await?;
+            self.with_invalidation(
+                Some(&mut state),
+                &name,
+                &target,
+                self.stop_container(&name, &target, wait_before_kill),
+            )
+            .await
         } else {
             self.stop_container(id, id, wait_before_kill).await
         }
@@ -627,30 +683,32 @@ where
             Error::RuntimeOperation(RuntimeOperation::RestartModule(id.to_owned()))
         })?;
 
-        let mut resume = self.lock_resume().await;
-        let container = if let Some(state) = &mut resume {
-            let (name, target) = self.inspect_managed_container(id).await?;
-            state
-                .invalidate(&name)
-                .context("could not invalidate resume entry before restart")?;
-            Some((name, target))
+        let mut resume = self.lock_for_invalidation().await?;
+        let container = if resume.is_some() {
+            Some(self.inspect_managed_container(id).await?)
         } else {
             None
         };
 
-        let target = container.as_ref().map_or(id, |(_, target)| target.as_str());
-        self.client
-            .container_restart(target, None)
-            .await
-            .context(Error::Docker)
-            .map_err(|e| {
-                log::warn!("{:?}", e);
-                e
-            })
-            .with_context(|| {
-                Error::RuntimeOperation(RuntimeOperation::RestartModule(id.to_owned()))
-            })?;
-        if let (Some(state), Some((name, target))) = (&mut resume, container) {
+        let target = container
+            .as_ref()
+            .map_or(id, |(_, target, _)| target.as_str());
+        let name = container.as_ref().map_or(id, |(name, _, _)| name.as_str());
+        self.with_invalidation(resume.as_deref_mut(), name, target, async {
+            self.client
+                .container_restart(target, None)
+                .await
+                .context(Error::Docker)
+                .map_err(|e| {
+                    log::warn!("{:?}", e);
+                    e
+                })
+                .with_context(|| {
+                    Error::RuntimeOperation(RuntimeOperation::RestartModule(id.to_owned()))
+                })
+        })
+        .await?;
+        if let (Some(state), Some((name, target, _))) = (&mut resume, container) {
             if let Err(err) = state.record(name, target) {
                 log::warn!("IoT Edge resume: could not record restarted module {id}: {err:#}");
             }
@@ -659,18 +717,16 @@ where
     }
 
     async fn remove(&self, id: &str) -> anyhow::Result<()> {
-        let mut resume = self.lock_resume().await;
-        let container = if let Some(state) = &mut resume {
-            let (name, target) = self.inspect_managed_container(id).await?;
-            state
-                .invalidate(&name)
-                .context("could not invalidate resume entry before removal")?;
-            Some((name, target))
+        let mut resume = self.lock_for_invalidation().await?;
+        let container = if resume.is_some() {
+            Some(self.inspect_managed_container(id).await?)
         } else {
             None
         };
-        let target = container.as_ref().map_or(id, |(_, target)| target.as_str());
-        let id = container.as_ref().map_or(id, |(name, _)| name.as_str());
+        let target = container
+            .as_ref()
+            .map_or(id, |(_, target, _)| target.as_str());
+        let id = container.as_ref().map_or(id, |(name, _, _)| name.as_str());
 
         // get the image id of the image associated with the module we want to delete
         let module_with_details = self.get(target).await?;
@@ -686,20 +742,23 @@ where
             Error::RuntimeOperation(RuntimeOperation::RemoveModule(id.to_owned()))
         })?;
 
-        self.client
-            .container_delete(
-                target, /* remove volumes */ false, /* force */ true,
-                /* remove link */ false,
-            )
-            .await
-            .context(Error::Docker)
-            .map_err(|e| {
-                log::warn!("{:?}", e);
-                e
-            })
-            .with_context(|| {
-                Error::RuntimeOperation(RuntimeOperation::RemoveModule(id.to_owned()))
-            })?;
+        self.with_invalidation(resume.as_deref_mut(), id, target, async {
+            self.client
+                .container_delete(
+                    target, /* remove volumes */ false, /* force */ true,
+                    /* remove link */ false,
+                )
+                .await
+                .context(Error::Docker)
+                .map_err(|e| {
+                    log::warn!("{:?}", e);
+                    e
+                })
+                .with_context(|| {
+                    Error::RuntimeOperation(RuntimeOperation::RemoveModule(id.to_owned()))
+                })
+        })
+        .await?;
 
         // update image use timestamp for image garbage collection job later
         self.image_use_data.record_image_use_timestamp(image_id)?;
@@ -952,7 +1011,7 @@ where
 
         // On reprovisioning, do not hand old containers to the watchdog if cleanup failed.
         anyhow::ensure!(
-            !failed || self.resume.is_none(),
+            !failed || matches!(self.resume, ResumeTracking::Disabled),
             "failed to remove all modules for the previous provisioning identity"
         );
         Ok(())
@@ -1141,17 +1200,19 @@ mod tests {
         let (_, target_and_operation) = path.split_once("/containers/").unwrap();
         let (target, operation) = target_and_operation.split_once('/').unwrap();
         if operation == "json" {
-            let id = match target {
-                "sensor" => "a",
-                "edgeAgent" => "b",
-                "failed" => "c",
-                "stale" => "d",
+            let (name, id) = match target {
+                "sensor" => ("sensor", "a"),
+                "edgeAgent" => ("edgeAgent", "b"),
+                "failed" => ("failed", "c"),
+                "stale" => ("stale", "d"),
+                _ if target == "a".repeat(64) => ("sensor", "a"),
                 _ => panic!("unexpected inspection: {target}"),
             };
             response(
                 200,
                 serde_json::json!({
-                    "Name": format!("/{target}"), "Id": id.repeat(64),
+                    "Name": format!("/{name}"), "Id": id.repeat(64), "Image": "test-image",
+                    "State": { "Status": "running" },
                     "Config": { "Labels": { (OWNER_LABEL_KEY): OWNER_LABEL_VALUE } },
                 }),
             )
@@ -1166,8 +1227,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn resume_uses_only_exact_existing_ids_and_starts_agent_last() {
+    struct ResumeFixture {
+        dir: crate::resume::tests::TestDir,
+        runtime: DockerModuleRuntime<hyper::client::HttpConnector>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    }
+
+    impl Drop for ResumeFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn resume_fixture(respond: fn(&str) -> hyper::Response<hyper::Body>) -> ResumeFixture {
         use hyper::service::{make_service_fn, service_fn};
         use std::convert::Infallible;
 
@@ -1181,14 +1254,14 @@ mod tests {
                     Ok::<_, Infallible>(service_fn(move |request: hyper::Request<_>| {
                         let path = request.uri().path();
                         observed.lock().unwrap().push(path.to_owned());
-                        std::future::ready(Ok::<_, Infallible>(resume_test_response(path)))
+                        std::future::ready(Ok::<_, Infallible>(respond(path)))
                     }))
                 }
             }));
         let base_path = format!("http://{}", server.local_addr());
         let server_task = tokio::spawn(server);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let workload_task = tokio::spawn(async move {
+        tokio::spawn(async move {
             while let Some(action) = receiver.recv().await {
                 if let ModuleAction::Start(name, ack) = action {
                     assert!(matches!(name.as_str(), "sensor" | "edgeAgent" | "failed"));
@@ -1196,7 +1269,7 @@ mod tests {
                 }
             }
         });
-        let mut runtime = DockerModuleRuntime {
+        let runtime = DockerModuleRuntime {
             client: DockerApiClient::new(hyper::client::HttpConnector::new()).with_configuration(
                 Configuration {
                     base_path,
@@ -1208,9 +1281,26 @@ mod tests {
             allow_elevated_docker_permissions: false,
             additional_info: BTreeMap::new(),
             image_use_data: ImagePruneData::new(&dir.0, Default::default()).unwrap(),
-            resume: None,
+            resume: ResumeTracking::Disabled,
         };
 
+        ResumeFixture {
+            runtime,
+            dir,
+            requests,
+            server: server_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_uses_only_exact_existing_ids_and_starts_agent_last() {
+        let mut fixture = resume_fixture(resume_test_response);
+        let ResumeFixture {
+            runtime,
+            dir,
+            requests,
+            ..
+        } = &mut fixture;
         runtime.enable_resume(&dir.0, "device".to_owned());
         runtime.start("sensor").await.unwrap();
         assert!(runtime.start("failed").await.is_err());
@@ -1259,10 +1349,81 @@ mod tests {
             .ordered_modules("edgeAgent")
             .iter()
             .any(|(name, _)| *name == "sensor"));
+    }
 
-        drop(runtime);
-        workload_task.await.unwrap();
-        server_task.abort();
+    #[tokio::test]
+    async fn unavailable_resume_storage_never_acknowledges_an_untracked_stop() {
+        let mut fixture = resume_fixture(resume_test_response);
+        let runtime = &mut fixture.runtime;
+        let path = fixture.dir.0.join("mount");
+        let offline = fixture.dir.0.join("offline");
+        std::fs::create_dir(&path).unwrap();
+        runtime.enable_resume(&path, "device".into());
+        runtime.start("sensor").await.unwrap();
+
+        std::fs::rename(&path, &offline).unwrap();
+        runtime.enable_resume(&path, "device".into());
+        fixture.requests.lock().unwrap().clear();
+        runtime.resume_modules("edgeAgent").await;
+        assert!(runtime.stop("sensor", None).await.is_err());
+        assert!(fixture.requests.lock().unwrap().is_empty());
+
+        std::fs::rename(offline, &path).unwrap();
+        runtime.enable_resume(&path, "device".into());
+        runtime.stop("sensor", None).await.unwrap();
+        runtime.enable_resume(&path, "device".into());
+        fixture.requests.lock().unwrap().clear();
+        runtime.resume_modules("edgeAgent").await;
+        assert!(fixture.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_lifecycle_operations_preserve_resume_for_the_running_id() {
+        let mut fixture = resume_fixture(|path| {
+            if path.ends_with("/stop")
+                || path.ends_with("/restart")
+                || path.ends_with(&"a".repeat(64))
+            {
+                hyper::Response::builder()
+                    .status(409)
+                    .body(hyper::Body::from("conflict"))
+                    .unwrap()
+            } else {
+                resume_test_response(path)
+            }
+        });
+        let runtime = &mut fixture.runtime;
+        runtime.enable_resume(&fixture.dir.0, "device".into());
+        runtime.start("sensor").await.unwrap();
+        let id = "a".repeat(64);
+        for operation in ["stop", "restart", "remove"] {
+            let err = match operation {
+                "stop" => runtime.stop("sensor", None).await,
+                "restart" => runtime.restart("sensor").await,
+                _ => ModuleRuntime::remove(runtime, "sensor").await,
+            }
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<docker::apis::ApiError>().unwrap().code,
+                hyper::StatusCode::CONFLICT
+            );
+            runtime.enable_resume(&fixture.dir.0, "device".into());
+            fixture.requests.lock().unwrap().clear();
+            runtime.resume_modules("edgeAgent").await;
+            assert_eq!(
+                *fixture.requests.lock().unwrap(),
+                [
+                    "/containers/sensor/json".to_owned(),
+                    format!("/containers/{id}/start")
+                ]
+            );
+        }
+        // A rejection is not a managed start of a previously ineligible module.
+        assert!(runtime.stop("failed", None).await.is_err());
+        assert_eq!(
+            fixture.dir.open("device").ordered_modules("edgeAgent"),
+            [("sensor", id.as_str())]
+        );
     }
 
     #[test]

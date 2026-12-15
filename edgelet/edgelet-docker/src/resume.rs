@@ -39,7 +39,7 @@ impl ResumeState {
         };
 
         let path = dir.join("resume.json");
-        let reason = match fs::read(&path) {
+        let reason = match fs::read(path) {
             Ok(data) => match serde_json::from_slice::<ResumeList>(&data) {
                 Ok(list) if list.is_valid() => {
                     if list.identity == state.list.identity {
@@ -96,12 +96,19 @@ impl ResumeState {
         self.flush()
     }
 
-    pub(crate) fn invalidate(&mut self, name: &str) -> anyhow::Result<()> {
-        if self.list.modules.remove(name).is_some() {
+    pub(crate) fn invalidate(&mut self, name: &str) -> anyhow::Result<Option<String>> {
+        let previous = self.list.modules.remove(name);
+        if previous.is_some() {
             self.dirty = true;
         }
-        // Retry any unsynced write, even if this entry was already removed in memory.
-        self.flush()
+        if let Err(err) = self.flush() {
+            // The caller must not perform the operation. Preserve eligibility for a retry.
+            if let Some(id) = previous {
+                self.list.modules.insert(name.to_owned(), id);
+            }
+            return Err(err);
+        }
+        Ok(previous)
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {

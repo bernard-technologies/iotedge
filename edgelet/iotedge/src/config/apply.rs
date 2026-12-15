@@ -564,6 +564,8 @@ async fn execute_inner(
             image_garbage_collection,
         },
 
+        resume_dir: None,
+
         moby_runtime: {
             let super_config::MobyRuntime {
                 uri,
